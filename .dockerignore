@@ -1,0 +1,8 @@
+.git
+.env
+myenv
+__pycache__
+*.pyc
+.pytest_cache
+.cursor
+output
