@@ -1,5 +1,8 @@
 import json
 import os
+import shutil
+import subprocess
+import tempfile
 import uuid
 from functools import lru_cache
 from pathlib import Path
@@ -20,6 +23,9 @@ FIRESTORE_SOUNDSCAPES = "soundscapes"
 
 GCP_BUCKET = os.environ.get("GCP_PUBLIC_BUCKET", "meditate-now-public")
 GCP_CUSTOM_SOUNDSCAPE_PREFIX = "custom_soundscapes"
+
+# Longest segment kept from each upload (seconds).
+MAX_UPLOAD_AUDIO_SECONDS = 600
 
 # Allowed uploads (extension -> Content-Type when browser sends octet-stream).
 _AUDIO_EXT_TO_TYPE: dict[str, str] = {
@@ -115,6 +121,63 @@ def _content_type_for_upload(filename: str, mimetype: str | None) -> str:
     return "application/octet-stream"
 
 
+def _ffmpeg_truncate_to_max_duration(src: Path, dst: Path, ext: str, max_seconds: int) -> None:
+    """Trim audio to the first `max_seconds` using ffmpeg (stream copy, then re-encode on failure)."""
+    base = [
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(src),
+        "-t",
+        str(max_seconds),
+    ]
+    try:
+        subprocess.run(
+            [*base, "-c", "copy", str(dst)],
+            check=True,
+            capture_output=True,
+            timeout=600,
+        )
+        return
+    except subprocess.CalledProcessError:
+        pass
+    if ext == ".mp3":
+        enc = ["-c:a", "libmp3lame", "-q:a", "4"]
+    else:
+        enc = []
+    subprocess.run(
+        [*base, *enc, str(dst)],
+        check=True,
+        capture_output=True,
+        timeout=600,
+    )
+
+
+def _write_upload_to_temp_and_truncate(fs, ext: str) -> Path:
+    """Spool multipart stream to a temp file, replace with ffmpeg-trimmed output (same suffix)."""
+    with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp_in:
+        shutil.copyfileobj(fs.stream, tmp_in, length=1024 * 1024)
+        in_path = Path(tmp_in.name)
+    out_path: Path | None = None
+    try:
+        fd, out_name = tempfile.mkstemp(suffix=ext)
+        os.close(fd)
+        out_path = Path(out_name)
+        _ffmpeg_truncate_to_max_duration(in_path, out_path, ext, MAX_UPLOAD_AUDIO_SECONDS)
+        in_path.unlink(missing_ok=True)
+        result = out_path
+        out_path = None
+        return result
+    except Exception:
+        if out_path is not None:
+            out_path.unlink(missing_ok=True)
+        in_path.unlink(missing_ok=True)
+        raise
+
+
 def _multipart_audio_files():
     """Collect FileStorage parts from common field names."""
     for field in ("files", "audio", "file"):
@@ -154,16 +217,42 @@ def _fetch_sorted_collection(db, collection_name: str) -> list:
     return items
 
 
+def _valid_firebase_uid(raw: str | None) -> str | None:
+    """Firebase Auth uid: non-empty string, max 128 chars (Firebase limit)."""
+    if not raw or not isinstance(raw, str):
+        return None
+    uid = raw.strip()
+    if not uid or len(uid) > 128:
+        return None
+    return uid
+
+
+def _custom_soundscape_public(item: dict) -> dict:
+    """Omit server-only owner field from API payloads."""
+    return {k: v for k, v in item.items() if k != "firebase_uid"}
+
+
+def _fetch_custom_soundscapes_for_user(db, firebase_uid: str | None) -> list:
+    if not firebase_uid:
+        return []
+    col = db.collection(FIRESTORE_COLLECTION)
+    items = [_doc_to_item(s) for s in col.where("firebase_uid", "==", firebase_uid).stream()]
+    items.sort(key=_meditation_sound_sort_key)
+    return [_custom_soundscape_public(i) for i in items]
+
+
 @app.route("/meditation-sounds", methods=["GET"])
 def meditation_sounds():
     try:
         db = _firestore_db()
     except ValueError as e:
         return jsonify({"error": str(e)}), 500
+    uid = _valid_firebase_uid(request.args.get("firebase_uid"))
+    custom = _fetch_custom_soundscapes_for_user(db, uid)
     return jsonify(
         {
             "bells": _fetch_sorted_collection(db, FIRESTORE_BELLS),
-            "custom_soundscapes": _fetch_sorted_collection(db, FIRESTORE_COLLECTION),
+            "custom_soundscapes": custom,
             "soundscapes": _fetch_sorted_collection(db, FIRESTORE_SOUNDSCAPES),
         }
     )
@@ -171,10 +260,15 @@ def meditation_sounds():
 
 @app.route("/upload-audio", methods=["POST"])
 def upload_audio():
-    """Multipart body: one or more MP3/WAV files under field name `files` (or `audio` / `file`)."""
+    """Multipart body: one or more MP3/WAV files under field name `files` (or `audio` / `file`).
+    Each file is trimmed to the first 10 minutes before upload to storage."""
     parts = _multipart_audio_files()
     if not parts:
         return jsonify({"error": "No audio files found. Use multipart field `files` (multiple allowed)."}), 400
+
+    firebase_uid = _valid_firebase_uid(request.form.get("firebase_uid"))
+    if not firebase_uid:
+        return jsonify({"error": "Field `firebase_uid` (Firebase Auth user id) is required."}), 400
 
     try:
         db = _firestore_db()
@@ -205,15 +299,38 @@ def upload_audio():
         content_type = _content_type_for_upload(filename, fs.mimetype)
 
         blob = bucket.blob(blob_name)
+        trimmed_path: Path | None = None
         try:
-            blob.upload_from_file(fs.stream, content_type=content_type, rewind=True)
+            try:
+                trimmed_path = _write_upload_to_temp_and_truncate(fs, ext)
+            except FileNotFoundError:
+                errors.append(
+                    {
+                        "filename": filename,
+                        "error": "ffmpeg is required to cap uploads at 10 minutes but was not found on PATH",
+                    }
+                )
+                continue
+            except subprocess.CalledProcessError as e:
+                err = (e.stderr or b"").decode(errors="replace").strip() or str(e)
+                errors.append({"filename": filename, "error": f"Audio trim failed: {err}"})
+                continue
+            blob.upload_from_filename(str(trimmed_path), content_type=content_type)
         except Exception as e:
             errors.append({"filename": filename, "error": f"Upload failed: {e}"})
             continue
+        finally:
+            if trimmed_path is not None:
+                trimmed_path.unlink(missing_ok=True)
 
         media_url = _public_gcs_url(GCP_BUCKET, blob_name)
         # Client treats custom_soundscapes as playable when status is success (matches YouTube pipeline).
-        payload = {"media_url": media_url, "name": display_name, "status": "success"}
+        payload = {
+            "media_url": media_url,
+            "name": display_name,
+            "status": "success",
+            "firebase_uid": firebase_uid,
+        }
         try:
             col.document(doc_id).set(payload)
         except Exception as e:
@@ -224,7 +341,7 @@ def upload_audio():
                 pass
             continue
 
-        created.append({"id": doc_id, **payload})
+        created.append(_custom_soundscape_public({"id": doc_id, **payload}))
 
     if not created and errors:
         return jsonify({"error": "No files could be uploaded", "details": errors}), 400
