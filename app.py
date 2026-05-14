@@ -1,9 +1,9 @@
 import json
 import os
 import shutil
-import subprocess
 import tempfile
 import uuid
+from datetime import timedelta
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import unquote, urlparse
@@ -24,8 +24,8 @@ FIRESTORE_SOUNDSCAPES = "soundscapes"
 GCP_BUCKET = os.environ.get("GCP_PUBLIC_BUCKET", "meditate-now-public")
 GCP_CUSTOM_SOUNDSCAPE_PREFIX = "custom_soundscapes"
 
-# Longest segment kept from each upload (seconds).
-MAX_UPLOAD_AUDIO_SECONDS = 600
+# Signed PUT URL lifetime.
+_SIGNED_PUT_EXPIRATION = timedelta(minutes=30)
 
 # Allowed uploads (extension -> Content-Type when browser sends octet-stream).
 _AUDIO_EXT_TO_TYPE: dict[str, str] = {
@@ -80,6 +80,53 @@ def _storage_client():
     return storage.Client(credentials=creds, project=project_id)
 
 
+def _generate_v4_put_signed_url(blob, *, expiration, content_type: str) -> str:
+    """V4 signed PUT. Metadata / Cloud Run creds have no private key: use IAM signBlob.
+
+    google.cloud.storage._signing.generate_signed_url_v4 only skips local signing when
+    **both** ``access_token`` and ``service_account_email`` are set; otherwise it calls
+    ``ensure_signed_credentials`` and fails with "you need a private key".
+    """
+    creds, _ = _gcp_credentials_and_project()
+    from google.auth.transport.requests import Request as GoogleAuthRequest
+
+    request = GoogleAuthRequest()
+    base_kw = dict(version="v4", expiration=expiration, method="PUT", content_type=content_type)
+
+    if getattr(creds, "signer", None) is not None:
+        return blob.generate_signed_url(**base_kw, credentials=creds)
+
+    try:
+        creds.refresh(request)
+    except Exception as e:
+        raise ValueError(
+            "Could not refresh ADC for GCS URL signing. "
+            "Set GCS_SIGNING_SERVICE_ACCOUNT if the runtime cannot resolve the service account email."
+        ) from e
+
+    email = (os.environ.get("GCS_SIGNING_SERVICE_ACCOUNT") or "").strip()
+    if not email:
+        sa = getattr(creds, "service_account_email", None)
+        if isinstance(sa, str) and sa.strip():
+            email = sa.strip()
+    if not email:
+        raise ValueError(
+            "Could not determine service account email for signed URLs. "
+            "Set GCS_SIGNING_SERVICE_ACCOUNT to your Cloud Run service account email."
+        )
+
+    token = getattr(creds, "token", None)
+    if not isinstance(token, str) or not token:
+        raise ValueError("No access token after credential refresh; cannot sign URL via IAM.")
+
+    return blob.generate_signed_url(
+        **base_kw,
+        credentials=creds,
+        service_account_email=email,
+        access_token=token,
+    )
+
+
 def _public_gcs_url(bucket: str, blob_name: str) -> str:
     return f"https://storage.googleapis.com/{bucket}/{blob_name}"
 
@@ -121,61 +168,8 @@ def _content_type_for_upload(filename: str, mimetype: str | None) -> str:
     return "application/octet-stream"
 
 
-def _ffmpeg_truncate_to_max_duration(src: Path, dst: Path, ext: str, max_seconds: int) -> None:
-    """Trim audio to the first `max_seconds` using ffmpeg (stream copy, then re-encode on failure)."""
-    base = [
-        "ffmpeg",
-        "-y",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-i",
-        str(src),
-        "-t",
-        str(max_seconds),
-    ]
-    try:
-        subprocess.run(
-            [*base, "-c", "copy", str(dst)],
-            check=True,
-            capture_output=True,
-            timeout=600,
-        )
-        return
-    except subprocess.CalledProcessError:
-        pass
-    if ext == ".mp3":
-        enc = ["-c:a", "libmp3lame", "-q:a", "4"]
-    else:
-        enc = []
-    subprocess.run(
-        [*base, *enc, str(dst)],
-        check=True,
-        capture_output=True,
-        timeout=600,
-    )
-
-
-def _write_upload_to_temp_and_truncate(fs, ext: str) -> Path:
-    """Spool multipart stream to a temp file, replace with ffmpeg-trimmed output (same suffix)."""
-    with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp_in:
-        shutil.copyfileobj(fs.stream, tmp_in, length=1024 * 1024)
-        in_path = Path(tmp_in.name)
-    out_path: Path | None = None
-    try:
-        fd, out_name = tempfile.mkstemp(suffix=ext)
-        os.close(fd)
-        out_path = Path(out_name)
-        _ffmpeg_truncate_to_max_duration(in_path, out_path, ext, MAX_UPLOAD_AUDIO_SECONDS)
-        in_path.unlink(missing_ok=True)
-        result = out_path
-        out_path = None
-        return result
-    except Exception:
-        if out_path is not None:
-            out_path.unlink(missing_ok=True)
-        in_path.unlink(missing_ok=True)
-        raise
+def _custom_soundscape_blob_name(doc_id: str, ext: str) -> str:
+    return f"{GCP_CUSTOM_SOUNDSCAPE_PREFIX}/{doc_id}{ext}"
 
 
 def _multipart_audio_files():
@@ -258,13 +252,173 @@ def meditation_sounds():
     )
 
 
+@app.route("/upload-audio/prepare", methods=["POST"])
+def upload_audio_prepare():
+    """JSON: `firebase_uid`, `filename`; optional `content_type`. Returns signed PUT URL for the final GCS object."""
+    if not request.is_json:
+        return jsonify({"error": "JSON body required"}), 400
+    body = request.get_json(silent=True) or {}
+    firebase_uid = _valid_firebase_uid(body.get("firebase_uid"))
+    filename = body.get("filename")
+    if not firebase_uid:
+        return jsonify({"error": "Field `firebase_uid` (Firebase Auth user id) is required."}), 400
+    if not isinstance(filename, str) or not filename.strip():
+        return jsonify({"error": "Field `filename` is required."}), 400
+    filename = filename.strip()
+    ext = _normalize_extension(filename)
+    if not ext:
+        return jsonify(
+            {
+                "error": f"Unsupported type (allowed: {', '.join(sorted(_AUDIO_EXT_TO_TYPE))})",
+            }
+        ), 400
+
+    ct_hint = body.get("content_type")
+    ct_hint_s = ct_hint.strip() if isinstance(ct_hint, str) and ct_hint.strip() else None
+    content_type = _content_type_for_upload(filename, ct_hint_s)
+
+    try:
+        st = _storage_client()
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 500
+
+    doc_id = str(uuid.uuid4())
+    bucket = st.bucket(GCP_BUCKET)
+    dest = bucket.blob(_custom_soundscape_blob_name(doc_id, ext))
+    try:
+        upload_url = _generate_v4_put_signed_url(
+            dest,
+            expiration=_SIGNED_PUT_EXPIRATION,
+            content_type=content_type,
+        )
+    except Exception as e:
+        return jsonify({"error": f"Could not create upload URL: {e}"}), 500
+
+    return jsonify(
+        {
+            "doc_id": doc_id,
+            "upload_url": upload_url,
+            "content_type": content_type,
+            "ext": ext,
+        }
+    ), 200
+
+
+def _upload_audio_register_json(body: dict):
+    """After browser PUT to signed URL: create Firestore row when object exists."""
+    firebase_uid = _valid_firebase_uid(body.get("firebase_uid"))
+    doc_id_raw = body.get("doc_id")
+    ext_raw = body.get("ext")
+
+    if not firebase_uid:
+        return (
+            jsonify(
+                {
+                    "created": [],
+                    "errors": [{"filename": "upload", "error": "Field `firebase_uid` is required."}],
+                }
+            ),
+            400,
+        )
+    if not isinstance(doc_id_raw, str) or not _valid_custom_soundscape_doc_id(doc_id_raw):
+        return (
+            jsonify(
+                {"created": [], "errors": [{"filename": "upload", "error": "Invalid `doc_id`."}]},
+            ),
+            400,
+        )
+    doc_id = doc_id_raw
+    if not isinstance(ext_raw, str) or ext_raw not in _AUDIO_EXT_TO_TYPE:
+        return (
+            jsonify(
+                {
+                    "created": [],
+                    "errors": [{"filename": "upload", "error": "Invalid `ext` (expected `.mp3` or `.wav`)."}],
+                }
+            ),
+            400,
+        )
+    ext = ext_raw
+
+    fn = body.get("filename")
+    display_name = _display_name_from_upload(fn if isinstance(fn, str) else "")
+
+    try:
+        db = _firestore_db()
+        st = _storage_client()
+    except ValueError as e:
+        return jsonify({"created": [], "errors": [{"filename": display_name, "error": str(e)}]}), 500
+
+    bucket = st.bucket(GCP_BUCKET)
+    col = db.collection(FIRESTORE_COLLECTION)
+    blob_name = _custom_soundscape_blob_name(doc_id, ext)
+    blob = bucket.blob(blob_name)
+
+    if not blob.exists():
+        return (
+            jsonify(
+                {
+                    "created": [],
+                    "errors": [
+                        {
+                            "filename": display_name,
+                            "error": "File not in storage yet. PUT to `upload_url` from /upload-audio/prepare, then POST again.",
+                        }
+                    ],
+                }
+            ),
+            400,
+        )
+
+    ref = col.document(doc_id)
+    if ref.get().exists:
+        return (
+            jsonify(
+                {
+                    "created": [],
+                    "errors": [{"filename": display_name, "error": "This id is already registered."}],
+                }
+            ),
+            409,
+        )
+
+    media_url = _public_gcs_url(GCP_BUCKET, blob_name)
+    payload = {
+        "media_url": media_url,
+        "name": display_name,
+        "status": "success",
+        "firebase_uid": firebase_uid,
+    }
+    try:
+        ref.set(payload)
+    except Exception as e:
+        return (
+            jsonify(
+                {
+                    "created": [],
+                    "errors": [{"filename": display_name, "error": f"Firestore failed: {e}"}],
+                }
+            ),
+            500,
+        )
+
+    item = _custom_soundscape_public({"id": doc_id, **payload})
+    return jsonify({"created": [item], "errors": []}), 201
+
+
 @app.route("/upload-audio", methods=["POST"])
 def upload_audio():
-    """Multipart body: one or more MP3/WAV files under field name `files` (or `audio` / `file`).
-    Each file is trimmed to the first 10 minutes before upload to storage."""
+    """Register after signed PUT: JSON body `firebase_uid`, `doc_id`, `ext`, optional `filename`.
+
+    Or multipart: field `files` (and `firebase_uid`) uploads bytes directly (same path as prepare)."""
+    if request.is_json:
+        body = request.get_json(silent=True) or {}
+        if isinstance(body.get("doc_id"), str):
+            return _upload_audio_register_json(body)
+
     parts = _multipart_audio_files()
     if not parts:
-        return jsonify({"error": "No audio files found. Use multipart field `files` (multiple allowed)."}), 400
+        return jsonify({"error": "No audio files found. Use multipart field `files`, or JSON with doc_id after a signed PUT."}), 400
 
     firebase_uid = _valid_firebase_uid(request.form.get("firebase_uid"))
     if not firebase_uid:
@@ -294,37 +448,25 @@ def upload_audio():
             continue
 
         doc_id = str(uuid.uuid4())
-        blob_name = f"{GCP_CUSTOM_SOUNDSCAPE_PREFIX}/{doc_id}{ext}"
         display_name = _display_name_from_upload(filename)
         content_type = _content_type_for_upload(filename, fs.mimetype)
-
+        blob_name = _custom_soundscape_blob_name(doc_id, ext)
         blob = bucket.blob(blob_name)
-        trimmed_path: Path | None = None
+
+        tmp_path: str | None = None
         try:
-            try:
-                trimmed_path = _write_upload_to_temp_and_truncate(fs, ext)
-            except FileNotFoundError:
-                errors.append(
-                    {
-                        "filename": filename,
-                        "error": "ffmpeg is required to cap uploads at 10 minutes but was not found on PATH",
-                    }
-                )
-                continue
-            except subprocess.CalledProcessError as e:
-                err = (e.stderr or b"").decode(errors="replace").strip() or str(e)
-                errors.append({"filename": filename, "error": f"Audio trim failed: {err}"})
-                continue
-            blob.upload_from_filename(str(trimmed_path), content_type=content_type)
+            with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp:
+                shutil.copyfileobj(fs.stream, tmp, length=1024 * 1024)
+                tmp_path = tmp.name
+            blob.upload_from_filename(tmp_path, content_type=content_type)
         except Exception as e:
             errors.append({"filename": filename, "error": f"Upload failed: {e}"})
             continue
         finally:
-            if trimmed_path is not None:
-                trimmed_path.unlink(missing_ok=True)
+            if tmp_path is not None:
+                Path(tmp_path).unlink(missing_ok=True)
 
         media_url = _public_gcs_url(GCP_BUCKET, blob_name)
-        # Client treats custom_soundscapes as playable when status is success (matches YouTube pipeline).
         payload = {
             "media_url": media_url,
             "name": display_name,
