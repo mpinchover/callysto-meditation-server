@@ -3,7 +3,7 @@ import os
 import shutil
 import tempfile
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import unquote, urlparse
@@ -20,6 +20,7 @@ load_dotenv()
 FIRESTORE_COLLECTION = "custom_soundscapes"
 FIRESTORE_BELLS = "bells"
 FIRESTORE_SOUNDSCAPES = "soundscapes"
+FIRESTORE_SESSIONS = "sessions"
 
 GCP_BUCKET = os.environ.get("GCP_PUBLIC_BUCKET", "meditate-now-public")
 GCP_CUSTOM_SOUNDSCAPE_PREFIX = "custom_soundscapes"
@@ -211,6 +212,55 @@ def _fetch_sorted_collection(db, collection_name: str) -> list:
     return items
 
 
+def _ensure_firebase_admin() -> None:
+    """Initialize Firebase Admin once (ADC or GOOGLE_SERVICE_ACCOUNT_KEY JSON)."""
+    import firebase_admin
+    from firebase_admin import credentials
+
+    if firebase_admin._apps:
+        return
+    raw = os.environ.get("GOOGLE_SERVICE_ACCOUNT_KEY")
+    if raw and raw.strip():
+        info = json.loads(raw.strip())
+        firebase_admin.initialize_app(credential=credentials.Certificate(info))
+    else:
+        firebase_admin.initialize_app()
+
+
+def _uid_from_authorization_bearer() -> str | None:
+    """Return Firebase Auth uid from `Authorization: Bearer <id_token>`, or None."""
+    auth_header = request.headers.get("Authorization") or ""
+    if not auth_header.startswith("Bearer "):
+        return None
+    token = auth_header[7:].strip()
+    if not token:
+        return None
+    try:
+        _ensure_firebase_admin()
+        from firebase_admin import auth as firebase_auth
+
+        decoded = firebase_auth.verify_id_token(token)
+        uid = decoded.get("uid")
+        return uid if isinstance(uid, str) and uid else None
+    except Exception:
+        return None
+
+
+def _epoch_ms_from_json(value) -> int | None:
+    """Parse JSON number as UTC instant in milliseconds (Firestore client uses same epoch)."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, float):
+        if not value == value:  # NaN
+            return None
+        value = int(value)
+    if isinstance(value, int):
+        if value < 0:
+            return None
+        return value
+    return None
+
+
 def _valid_firebase_uid(raw: str | None) -> str | None:
     """Firebase Auth uid: non-empty string, max 128 chars (Firebase limit)."""
     if not raw or not isinstance(raw, str):
@@ -233,6 +283,54 @@ def _fetch_custom_soundscapes_for_user(db, firebase_uid: str | None) -> list:
     items = [_doc_to_item(s) for s in col.where("firebase_uid", "==", firebase_uid).stream()]
     items.sort(key=_meditation_sound_sort_key)
     return [_custom_soundscape_public(i) for i in items]
+
+
+@app.route("/sessions", methods=["POST"])
+def create_session():
+    """Record a meditation session end: JSON `started_at_ms`, `finished_at_ms` (epoch ms, UTC instant).
+
+    Requires `Authorization: Bearer <Firebase ID token>`. Writes `sessions` with
+    `user_id`, `started_at`, `finished_at` (Firestore timestamps).
+    """
+    if not request.is_json:
+        return jsonify({"error": "JSON body required"}), 400
+    user_id = _uid_from_authorization_bearer()
+    if not user_id:
+        return jsonify({"error": "Authorization: Bearer <Firebase ID token> required or invalid."}), 401
+
+    body = request.get_json(silent=True) or {}
+    started_ms = _epoch_ms_from_json(body.get("started_at_ms"))
+    finished_ms = _epoch_ms_from_json(body.get("finished_at_ms"))
+    if started_ms is None or finished_ms is None:
+        return (
+            jsonify(
+                {
+                    "error": "Fields `started_at_ms` and `finished_at_ms` (epoch milliseconds) are required.",
+                }
+            ),
+            400,
+        )
+    if started_ms > finished_ms:
+        return jsonify({"error": "`started_at_ms` must be <= `finished_at_ms`"}), 400
+
+    try:
+        db = _firestore_db()
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 500
+
+    started_dt = datetime.fromtimestamp(started_ms / 1000.0, tz=timezone.utc)
+    finished_dt = datetime.fromtimestamp(finished_ms / 1000.0, tz=timezone.utc)
+    payload = {
+        "user_id": user_id,
+        "started_at": started_dt,
+        "finished_at": finished_dt,
+    }
+    try:
+        _, doc_ref = db.collection(FIRESTORE_SESSIONS).add(payload)
+    except Exception as e:
+        return jsonify({"error": f"Firestore failed: {e}"}), 500
+
+    return jsonify({"id": doc_ref.id}), 201
 
 
 @app.route("/meditation-sounds", methods=["GET"])
