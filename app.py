@@ -389,14 +389,16 @@ def insight_for_day():
             continue
         text = item.get("insight")
         title = item.get("title")
+        date = item.get("date")
+        month = item.get("month")
         if isinstance(text, str) and text.strip() and isinstance(title, str) and title.strip():
-            entries.append({"insight": text.strip(), "title": title.strip()})
+            entries.append({"insight": text.strip(), "title": title.strip(), "date": date, "month": month})
 
     if not entries:
         return jsonify({"error": "No insight for this day."}), 404
 
     picked = random.choice(entries)
-    return jsonify({"insight": picked["insight"], "title": picked["title"]})
+    return jsonify({"insight": picked["insight"], "title": picked["title"], "date": picked["date"], "month": picked["month"]})
 
 
 @app.route("/meditation-sounds", methods=["GET"])
