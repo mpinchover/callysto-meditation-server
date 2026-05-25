@@ -1,5 +1,6 @@
 import json
 import os
+import random
 import shutil
 import tempfile
 import uuid
@@ -21,6 +22,9 @@ FIRESTORE_COLLECTION = "custom_soundscapes"
 FIRESTORE_BELLS = "bells"
 FIRESTORE_SOUNDSCAPES = "soundscapes"
 FIRESTORE_SESSIONS = "sessions"
+FIRESTORE_INSIGHTS = "insights"
+
+_DAYS_IN_MONTH = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
 
 GCP_BUCKET = os.environ.get("GCP_PUBLIC_BUCKET", "meditate-now-public")
 GCP_CUSTOM_SOUNDSCAPE_PREFIX = "custom_soundscapes"
@@ -212,6 +216,28 @@ def _fetch_sorted_collection(db, collection_name: str) -> list:
     return items
 
 
+def _int_query_param(name: str) -> int | None:
+    raw = request.args.get(name)
+    if raw is None:
+        return None
+    try:
+        return int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _valid_month_date(month: int, date: int) -> bool:
+    if month < 1 or month > 12:
+        return False
+    if date < 1 or date > _DAYS_IN_MONTH[month - 1]:
+        return False
+    return True
+
+
+def _insight_doc_id(month: int, date: int) -> str:
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"insight:{month:02d}:{date:02d}"))
+
+
 def _ensure_firebase_admin() -> None:
     """Initialize Firebase Admin once (ADC or GOOGLE_SERVICE_ACCOUNT_KEY JSON)."""
     import firebase_admin
@@ -331,6 +357,46 @@ def create_session():
         return jsonify({"error": f"Firestore failed: {e}"}), 500
 
     return jsonify({"id": doc_ref.id}), 201
+
+
+@app.route("/insight", methods=["GET"])
+def insight_for_day():
+    """Return a random insight for the given calendar day (`month`, `date` query params)."""
+    month = _int_query_param("month")
+    date = _int_query_param("date")
+    if month is None or date is None:
+        return jsonify({"error": "Query params `month` and `date` (integers) are required."}), 400
+    if not _valid_month_date(month, date):
+        return jsonify({"error": "Invalid `month` or `date`."}), 400
+
+    try:
+        db = _firestore_db()
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 500
+
+    snap = db.collection(FIRESTORE_INSIGHTS).document(_insight_doc_id(month, date)).get()
+    if not snap.exists:
+        return jsonify({"error": "No insight for this day."}), 404
+
+    data = snap.to_dict() or {}
+    insights = data.get("insights")
+    if not isinstance(insights, list) or not insights:
+        return jsonify({"error": "No insight for this day."}), 404
+
+    entries = []
+    for item in insights:
+        if not isinstance(item, dict):
+            continue
+        text = item.get("insight")
+        title = item.get("title")
+        if isinstance(text, str) and text.strip() and isinstance(title, str) and title.strip():
+            entries.append({"insight": text.strip(), "title": title.strip()})
+
+    if not entries:
+        return jsonify({"error": "No insight for this day."}), 404
+
+    picked = random.choice(entries)
+    return jsonify({"insight": picked["insight"], "title": picked["title"]})
 
 
 @app.route("/meditation-sounds", methods=["GET"])
