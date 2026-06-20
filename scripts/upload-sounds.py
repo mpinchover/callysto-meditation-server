@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sync GCS objects under soundscapes/ in meditate-now-public into Firestore collection soundscapes."""
+"""Sync GCS sound objects into Firestore (soundscapes/ and bells/)."""
 
 import json
 import logging
@@ -17,10 +17,12 @@ load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
 
-BUCKET_NAME = os.environ.get("GCP_PUBLIC_BUCKET", "meditate-now-public")
-SOUNDCAPES_PREFIX = "soundscapes"
-FIRESTORE_COLLECTION = "soundscapes"
+BUCKET_NAME = os.environ.get("GCP_PUBLIC_BUCKET", "callysto-public")
 FIRESTORE_BATCH_LIMIT = 500
+SYNC_TARGETS = (
+    ("soundscapes", "soundscapes"),
+    ("bells", "bells"),
+)
 
 
 def _credentials():
@@ -52,22 +54,14 @@ def _iter_sound_blobs(client: storage.Client, prefix: str):
         yield blob
 
 
-def sync():
-    creds, project_id = _credentials()
-    if not project_id:
-        logger.error("Service account JSON is missing project_id")
-        sys.exit(1)
-
-    storage_client = storage.Client(credentials=creds, project=project_id)
-    db = firestore.Client(credentials=creds, project=project_id)
-
+def _sync_prefix(db: firestore.Client, storage_client: storage.Client, prefix: str, collection: str):
     batch = db.batch()
     pending = 0
     count = 0
-    for blob in _iter_sound_blobs(storage_client, SOUNDCAPES_PREFIX):
+    for blob in _iter_sound_blobs(storage_client, prefix):
         media_url = _public_gcs_url(BUCKET_NAME, blob.name)
         display_name = Path(blob.name).stem
-        doc_ref = db.collection(FIRESTORE_COLLECTION).document(_doc_id_for_blob(blob.name))
+        doc_ref = db.collection(collection).document(_doc_id_for_blob(blob.name))
         batch.set(
             doc_ref,
             {
@@ -86,10 +80,23 @@ def sync():
     logger.info(
         "Wrote %s documents to collection %r from gs://%s/%s/",
         count,
-        FIRESTORE_COLLECTION,
+        collection,
         BUCKET_NAME,
-        SOUNDCAPES_PREFIX,
+        prefix,
     )
+
+
+def sync():
+    creds, project_id = _credentials()
+    if not project_id:
+        logger.error("Service account JSON is missing project_id")
+        sys.exit(1)
+
+    storage_client = storage.Client(credentials=creds, project=project_id)
+    db = firestore.Client(credentials=creds, project=project_id)
+
+    for prefix, collection in SYNC_TARGETS:
+        _sync_prefix(db, storage_client, prefix, collection)
 
 
 if __name__ == "__main__":

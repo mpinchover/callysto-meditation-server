@@ -1,42 +1,25 @@
 import json
 import os
 import random
-import shutil
-import tempfile
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from functools import lru_cache
-from pathlib import Path
-from urllib.parse import unquote, urlparse
 
 import google.auth
 from dotenv import load_dotenv
 from flask import Flask, jsonify, request
 from flask_cors import CORS
-from google.cloud import firestore, storage
+from google.cloud import firestore
 from google.oauth2 import service_account
 
 load_dotenv()
 
-FIRESTORE_COLLECTION = "custom_soundscapes"
 FIRESTORE_BELLS = "bells"
 FIRESTORE_SOUNDSCAPES = "soundscapes"
 FIRESTORE_SESSIONS = "sessions"
 FIRESTORE_INSIGHTS = "insights"
 
 _DAYS_IN_MONTH = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
-
-GCP_BUCKET = os.environ.get("GCP_PUBLIC_BUCKET", "meditate-now-public")
-GCP_CUSTOM_SOUNDSCAPE_PREFIX = "custom_soundscapes"
-
-# Signed PUT URL lifetime.
-_SIGNED_PUT_EXPIRATION = timedelta(minutes=30)
-
-# Allowed uploads (extension -> Content-Type when browser sends octet-stream).
-_AUDIO_EXT_TO_TYPE: dict[str, str] = {
-    ".mp3": "audio/mpeg",
-    ".wav": "audio/wav",
-}
 
 app = Flask(__name__)
 
@@ -80,124 +63,9 @@ def _firestore_db():
     return firestore.Client(credentials=creds, project=project_id)
 
 
-def _storage_client():
-    creds, project_id = _gcp_credentials_and_project()
-    return storage.Client(credentials=creds, project=project_id)
-
-
-def _generate_v4_put_signed_url(blob, *, expiration, content_type: str) -> str:
-    """V4 signed PUT. Metadata / Cloud Run creds have no private key: use IAM signBlob.
-
-    google.cloud.storage._signing.generate_signed_url_v4 only skips local signing when
-    **both** ``access_token`` and ``service_account_email`` are set; otherwise it calls
-    ``ensure_signed_credentials`` and fails with "you need a private key".
-    """
-    creds, _ = _gcp_credentials_and_project()
-    from google.auth.transport.requests import Request as GoogleAuthRequest
-
-    request = GoogleAuthRequest()
-    base_kw = dict(version="v4", expiration=expiration, method="PUT", content_type=content_type)
-
-    if getattr(creds, "signer", None) is not None:
-        return blob.generate_signed_url(**base_kw, credentials=creds)
-
-    try:
-        creds.refresh(request)
-    except Exception as e:
-        raise ValueError(
-            "Could not refresh ADC for GCS URL signing. "
-            "Set GCS_SIGNING_SERVICE_ACCOUNT if the runtime cannot resolve the service account email."
-        ) from e
-
-    email = (os.environ.get("GCS_SIGNING_SERVICE_ACCOUNT") or "").strip()
-    if not email:
-        sa = getattr(creds, "service_account_email", None)
-        if isinstance(sa, str) and sa.strip():
-            email = sa.strip()
-    if not email:
-        raise ValueError(
-            "Could not determine service account email for signed URLs. "
-            "Set GCS_SIGNING_SERVICE_ACCOUNT to your Cloud Run service account email."
-        )
-
-    token = getattr(creds, "token", None)
-    if not isinstance(token, str) or not token:
-        raise ValueError("No access token after credential refresh; cannot sign URL via IAM.")
-
-    return blob.generate_signed_url(
-        **base_kw,
-        credentials=creds,
-        service_account_email=email,
-        access_token=token,
-    )
-
-
-def _public_gcs_url(bucket: str, blob_name: str) -> str:
-    return f"https://storage.googleapis.com/{bucket}/{blob_name}"
-
-
-def _blob_name_from_public_gcs_url(url: str, bucket: str) -> str | None:
-    """Parse `https://storage.googleapis.com/<bucket>/<blob>` into blob object path."""
-    try:
-        u = urlparse(url)
-        if u.scheme not in ("http", "https") or u.netloc != "storage.googleapis.com":
-            return None
-        path = u.path.lstrip("/")
-        prefix = f"{bucket}/"
-        if not path.startswith(prefix):
-            return None
-        return unquote(path[len(prefix) :])
-    except Exception:
-        return None
-
-
-def _display_name_from_upload(filename: str) -> str:
-    base = Path(filename).name
-    base = base.replace("\x00", "").strip()
-    return base if base else "audio"
-
-
-def _normalize_extension(filename: str) -> str | None:
-    ext = Path(filename).suffix.lower()
-    return ext if ext in _AUDIO_EXT_TO_TYPE else None
-
-
-def _content_type_for_upload(filename: str, mimetype: str | None) -> str:
-    ext = Path(filename).suffix.lower()
-    if ext in _AUDIO_EXT_TO_TYPE:
-        if mimetype and mimetype != "application/octet-stream":
-            return mimetype
-        return _AUDIO_EXT_TO_TYPE[ext]
-    if mimetype and mimetype.startswith("audio/"):
-        return mimetype
-    return "application/octet-stream"
-
-
-def _custom_soundscape_blob_name(doc_id: str, ext: str) -> str:
-    return f"{GCP_CUSTOM_SOUNDSCAPE_PREFIX}/{doc_id}{ext}"
-
-
-def _multipart_audio_files():
-    """Collect FileStorage parts from common field names."""
-    for field in ("files", "audio", "file"):
-        parts = request.files.getlist(field)
-        if parts:
-            return [p for p in parts if p.filename]
-    return []
-
-
 def _doc_to_item(snapshot: firestore.DocumentSnapshot) -> dict:
     data = snapshot.to_dict() or {}
     return {"id": snapshot.id, **data}
-
-
-def _valid_custom_soundscape_doc_id(doc_id: str) -> bool:
-    """Reject empty or path-like ids; Firestore allows many characters — keep URL-safe."""
-    if not doc_id or len(doc_id) > 128:
-        return False
-    if "/" in doc_id or doc_id in (".", ".."):
-        return False
-    return True
 
 
 def _meditation_sound_sort_key(item: dict) -> str:
@@ -214,6 +82,44 @@ def _fetch_sorted_collection(db, collection_name: str) -> list:
     items = [_doc_to_item(s) for s in db.collection(collection_name).stream()]
     items.sort(key=_meditation_sound_sort_key)
     return items
+
+
+def _fetch_collection_ids(db, collection_name: str) -> list[str]:
+    ids = [s.id for s in db.collection(collection_name).stream()]
+    ids.sort()
+    return ids
+
+
+def _fetch_collection_summaries(db, collection_name: str) -> list[dict]:
+    items = [_doc_to_item(s) for s in db.collection(collection_name).stream()]
+    items.sort(key=_meditation_sound_sort_key)
+    summaries: list[dict] = []
+    for item in items:
+        doc_id = item.get("id")
+        if not isinstance(doc_id, str) or not doc_id:
+            continue
+        name = item.get("name")
+        if not isinstance(name, str) or not name.strip():
+            name = doc_id
+        summaries.append({"id": doc_id, "name": name.strip()})
+    return summaries
+
+
+def _valid_meditation_sound_doc_id(doc_id: str) -> bool:
+    if not doc_id or len(doc_id) > 128:
+        return False
+    if "/" in doc_id or doc_id in (".", ".."):
+        return False
+    return True
+
+
+def _get_meditation_sound_doc(db, collection_name: str, doc_id: str):
+    if not _valid_meditation_sound_doc_id(doc_id):
+        return None, (jsonify({"error": "Invalid id"}), 400)
+    snap = db.collection(collection_name).document(doc_id).get()
+    if not snap.exists:
+        return None, (jsonify({"error": "Not found"}), 404)
+    return _doc_to_item(snap), None
 
 
 def _int_query_param(name: str) -> int | None:
@@ -285,30 +191,6 @@ def _epoch_ms_from_json(value) -> int | None:
             return None
         return value
     return None
-
-
-def _valid_firebase_uid(raw: str | None) -> str | None:
-    """Firebase Auth uid: non-empty string, max 128 chars (Firebase limit)."""
-    if not raw or not isinstance(raw, str):
-        return None
-    uid = raw.strip()
-    if not uid or len(uid) > 128:
-        return None
-    return uid
-
-
-def _custom_soundscape_public(item: dict) -> dict:
-    """Omit server-only owner field from API payloads."""
-    return {k: v for k, v in item.items() if k != "firebase_uid"}
-
-
-def _fetch_custom_soundscapes_for_user(db, firebase_uid: str | None) -> list:
-    if not firebase_uid:
-        return []
-    col = db.collection(FIRESTORE_COLLECTION)
-    items = [_doc_to_item(s) for s in col.where("firebase_uid", "==", firebase_uid).stream()]
-    items.sort(key=_meditation_sound_sort_key)
-    return [_custom_soundscape_public(i) for i in items]
 
 
 @app.route("/sessions", methods=["POST"])
@@ -401,318 +283,43 @@ def insight_for_day():
     return jsonify({"insight": picked["insight"], "title": picked["title"], "date": picked["date"], "month": picked["month"]})
 
 
+_MEDITATION_SOUND_RESOURCES: dict[str, str] = {
+    "bells": FIRESTORE_BELLS,
+    "soundscapes": FIRESTORE_SOUNDSCAPES,
+}
+
+
+def _meditation_sound_collection(resource: str) -> str | None:
+    return _MEDITATION_SOUND_RESOURCES.get(resource)
+
+
 @app.route("/meditation-sounds", methods=["GET"])
 def meditation_sounds():
     try:
         db = _firestore_db()
     except ValueError as e:
         return jsonify({"error": str(e)}), 500
-    uid = _valid_firebase_uid(request.args.get("firebase_uid"))
-    custom = _fetch_custom_soundscapes_for_user(db, uid)
     return jsonify(
         {
-            "bells": _fetch_sorted_collection(db, FIRESTORE_BELLS),
-            "custom_soundscapes": custom,
-            "soundscapes": _fetch_sorted_collection(db, FIRESTORE_SOUNDSCAPES),
+            "bells": _fetch_collection_summaries(db, FIRESTORE_BELLS),
+            "soundscapes": _fetch_collection_summaries(db, FIRESTORE_SOUNDSCAPES),
         }
     )
 
 
-@app.route("/upload-audio/prepare", methods=["POST"])
-def upload_audio_prepare():
-    """JSON: `firebase_uid`, `filename`; optional `content_type`. Returns signed PUT URL for the final GCS object."""
-    if not request.is_json:
-        return jsonify({"error": "JSON body required"}), 400
-    body = request.get_json(silent=True) or {}
-    firebase_uid = _valid_firebase_uid(body.get("firebase_uid"))
-    filename = body.get("filename")
-    if not firebase_uid:
-        return jsonify({"error": "Field `firebase_uid` (Firebase Auth user id) is required."}), 400
-    if not isinstance(filename, str) or not filename.strip():
-        return jsonify({"error": "Field `filename` is required."}), 400
-    filename = filename.strip()
-    ext = _normalize_extension(filename)
-    if not ext:
-        return jsonify(
-            {
-                "error": f"Unsupported type (allowed: {', '.join(sorted(_AUDIO_EXT_TO_TYPE))})",
-            }
-        ), 400
-
-    ct_hint = body.get("content_type")
-    ct_hint_s = ct_hint.strip() if isinstance(ct_hint, str) and ct_hint.strip() else None
-    content_type = _content_type_for_upload(filename, ct_hint_s)
-
-    try:
-        st = _storage_client()
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 500
-
-    doc_id = str(uuid.uuid4())
-    bucket = st.bucket(GCP_BUCKET)
-    dest = bucket.blob(_custom_soundscape_blob_name(doc_id, ext))
-    try:
-        upload_url = _generate_v4_put_signed_url(
-            dest,
-            expiration=_SIGNED_PUT_EXPIRATION,
-            content_type=content_type,
-        )
-    except Exception as e:
-        return jsonify({"error": f"Could not create upload URL: {e}"}), 500
-
-    return jsonify(
-        {
-            "doc_id": doc_id,
-            "upload_url": upload_url,
-            "content_type": content_type,
-            "ext": ext,
-        }
-    ), 200
-
-
-def _upload_audio_register_json(body: dict):
-    """After browser PUT to signed URL: create Firestore row when object exists."""
-    firebase_uid = _valid_firebase_uid(body.get("firebase_uid"))
-    doc_id_raw = body.get("doc_id")
-    ext_raw = body.get("ext")
-
-    if not firebase_uid:
-        return (
-            jsonify(
-                {
-                    "created": [],
-                    "errors": [{"filename": "upload", "error": "Field `firebase_uid` is required."}],
-                }
-            ),
-            400,
-        )
-    if not isinstance(doc_id_raw, str) or not _valid_custom_soundscape_doc_id(doc_id_raw):
-        return (
-            jsonify(
-                {"created": [], "errors": [{"filename": "upload", "error": "Invalid `doc_id`."}]},
-            ),
-            400,
-        )
-    doc_id = doc_id_raw
-    if not isinstance(ext_raw, str) or ext_raw not in _AUDIO_EXT_TO_TYPE:
-        return (
-            jsonify(
-                {
-                    "created": [],
-                    "errors": [{"filename": "upload", "error": "Invalid `ext` (expected `.mp3` or `.wav`)."}],
-                }
-            ),
-            400,
-        )
-    ext = ext_raw
-
-    fn = body.get("filename")
-    display_name = _display_name_from_upload(fn if isinstance(fn, str) else "")
-
-    try:
-        db = _firestore_db()
-        st = _storage_client()
-    except ValueError as e:
-        return jsonify({"created": [], "errors": [{"filename": display_name, "error": str(e)}]}), 500
-
-    bucket = st.bucket(GCP_BUCKET)
-    col = db.collection(FIRESTORE_COLLECTION)
-    blob_name = _custom_soundscape_blob_name(doc_id, ext)
-    blob = bucket.blob(blob_name)
-
-    if not blob.exists():
-        return (
-            jsonify(
-                {
-                    "created": [],
-                    "errors": [
-                        {
-                            "filename": display_name,
-                            "error": "File not in storage yet. PUT to `upload_url` from /upload-audio/prepare, then POST again.",
-                        }
-                    ],
-                }
-            ),
-            400,
-        )
-
-    ref = col.document(doc_id)
-    if ref.get().exists:
-        return (
-            jsonify(
-                {
-                    "created": [],
-                    "errors": [{"filename": display_name, "error": "This id is already registered."}],
-                }
-            ),
-            409,
-        )
-
-    media_url = _public_gcs_url(GCP_BUCKET, blob_name)
-    payload = {
-        "media_url": media_url,
-        "name": display_name,
-        "status": "success",
-        "firebase_uid": firebase_uid,
-    }
-    try:
-        ref.set(payload)
-    except Exception as e:
-        return (
-            jsonify(
-                {
-                    "created": [],
-                    "errors": [{"filename": display_name, "error": f"Firestore failed: {e}"}],
-                }
-            ),
-            500,
-        )
-
-    item = _custom_soundscape_public({"id": doc_id, **payload})
-    return jsonify({"created": [item], "errors": []}), 201
-
-
-@app.route("/upload-audio", methods=["POST"])
-def upload_audio():
-    """Register after signed PUT: JSON body `firebase_uid`, `doc_id`, `ext`, optional `filename`.
-
-    Or multipart: field `files` (and `firebase_uid`) uploads bytes directly (same path as prepare)."""
-    if request.is_json:
-        body = request.get_json(silent=True) or {}
-        if isinstance(body.get("doc_id"), str):
-            return _upload_audio_register_json(body)
-
-    parts = _multipart_audio_files()
-    if not parts:
-        return jsonify({"error": "No audio files found. Use multipart field `files`, or JSON with doc_id after a signed PUT."}), 400
-
-    firebase_uid = _valid_firebase_uid(request.form.get("firebase_uid"))
-    if not firebase_uid:
-        return jsonify({"error": "Field `firebase_uid` (Firebase Auth user id) is required."}), 400
-
-    try:
-        db = _firestore_db()
-        st = _storage_client()
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 500
-
-    bucket = st.bucket(GCP_BUCKET)
-    col = db.collection(FIRESTORE_COLLECTION)
-    created: list[dict] = []
-    errors: list[dict] = []
-
-    for fs in parts:
-        filename = fs.filename or ""
-        ext = _normalize_extension(filename)
-        if not ext:
-            errors.append(
-                {
-                    "filename": filename,
-                    "error": f"Unsupported type (allowed: {', '.join(sorted(_AUDIO_EXT_TO_TYPE))})",
-                }
-            )
-            continue
-
-        doc_id = str(uuid.uuid4())
-        display_name = _display_name_from_upload(filename)
-        content_type = _content_type_for_upload(filename, fs.mimetype)
-        blob_name = _custom_soundscape_blob_name(doc_id, ext)
-        blob = bucket.blob(blob_name)
-
-        tmp_path: str | None = None
-        try:
-            with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp:
-                shutil.copyfileobj(fs.stream, tmp, length=1024 * 1024)
-                tmp_path = tmp.name
-            blob.upload_from_filename(tmp_path, content_type=content_type)
-        except Exception as e:
-            errors.append({"filename": filename, "error": f"Upload failed: {e}"})
-            continue
-        finally:
-            if tmp_path is not None:
-                Path(tmp_path).unlink(missing_ok=True)
-
-        media_url = _public_gcs_url(GCP_BUCKET, blob_name)
-        payload = {
-            "media_url": media_url,
-            "name": display_name,
-            "status": "success",
-            "firebase_uid": firebase_uid,
-        }
-        try:
-            col.document(doc_id).set(payload)
-        except Exception as e:
-            errors.append({"filename": filename, "error": f"Firestore failed: {e}"})
-            try:
-                blob.delete()
-            except Exception:
-                pass
-            continue
-
-        created.append(_custom_soundscape_public({"id": doc_id, **payload}))
-
-    if not created and errors:
-        return jsonify({"error": "No files could be uploaded", "details": errors}), 400
-    status = 201 if created and not errors else 207
-    return jsonify({"created": created, "errors": errors}), status
-
-
-@app.route("/custom-soundscape/<doc_id>", methods=["PATCH", "PUT"])
-def patch_custom_soundscape(doc_id: str):
-    """Rename: JSON body `{ "name": "New title" }`. `PUT` is an alias of `PATCH`."""
-    if not _valid_custom_soundscape_doc_id(doc_id):
-        return jsonify({"error": "Invalid id"}), 400
-    if not request.is_json:
-        return jsonify({"error": "JSON body required"}), 400
-    body = request.get_json(silent=True) or {}
-    name = body.get("name")
-    if not isinstance(name, str) or not name.strip():
-        return jsonify({"error": "Field `name` (non-empty string) is required"}), 400
-    name = name.strip()
-    if len(name) > 200:
-        return jsonify({"error": "name too long (max 200)"}), 400
-
+@app.route("/meditation-sounds/<resource>/<doc_id>", methods=["GET"])
+def get_meditation_sound(resource: str, doc_id: str):
+    collection = _meditation_sound_collection(resource)
+    if not collection:
+        return jsonify({"error": "Unknown resource"}), 400
     try:
         db = _firestore_db()
     except ValueError as e:
         return jsonify({"error": str(e)}), 500
-
-    ref = db.collection(FIRESTORE_COLLECTION).document(doc_id)
-    snap = ref.get()
-    if not snap.exists:
-        return jsonify({"error": "Not found"}), 404
-    ref.update({"name": name})
-    return jsonify({"id": doc_id, "name": name}), 200
-
-
-@app.route("/custom-soundscape/<doc_id>", methods=["DELETE"])
-def delete_custom_soundscape(doc_id: str):
-    """Remove: deletes the Firestore doc and, when `media_url` matches this bucket, the GCS object."""
-    if not _valid_custom_soundscape_doc_id(doc_id):
-        return jsonify({"error": "Invalid id"}), 400
-    try:
-        db = _firestore_db()
-        st = _storage_client()
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 500
-
-    ref = db.collection(FIRESTORE_COLLECTION).document(doc_id)
-    snap = ref.get()
-    if not snap.exists:
-        return jsonify({"error": "Not found"}), 404
-
-    data = snap.to_dict() or {}
-    media_url = data.get("media_url")
-    if isinstance(media_url, str) and media_url.strip():
-        blob_name = _blob_name_from_public_gcs_url(media_url.strip(), GCP_BUCKET)
-        if blob_name:
-            try:
-                st.bucket(GCP_BUCKET).blob(blob_name).delete()
-            except Exception:
-                pass
-
-    ref.delete()
-    return jsonify({"deleted": doc_id}), 200
+    item, err = _get_meditation_sound_doc(db, collection, doc_id)
+    if err:
+        return err
+    return jsonify(item)
 
 
 if __name__ == "__main__":
